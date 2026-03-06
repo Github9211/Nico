@@ -1,0 +1,176 @@
+import os
+import json
+from google.ads.googleads.client import GoogleAdsClient
+from google.ads.googleads.errors import GoogleAdsException
+import vertexai
+from vertexai.generative_models import GenerativeModel, GenerationConfig
+def get_existing_negatives(client, customer_id, shared_set_id):
+    ga_service = client.get_service("GoogleAdsService")
+    # Query per ottenere le keyword già presenti nella lista condivisa
+    query = f"""
+        SELECT shared_criterion.keyword.text
+        FROM shared_criterion
+        WHERE shared_set.id = {shared_set_id}
+    """
+    existing_keywords = set()
+    try:
+        response = ga_service.search(customer_id=customer_id, query=query)
+        for row in response:
+            existing_keywords.add(row.shared_criterion.keyword.text)
+        return existing_keywords
+    except GoogleAdsException as ex:
+        print(f"❌ Errore nel recupero della lista esclusioni: {ex}")
+        return set()
+
+def get_search_terms(client, customer_id, existing_negatives):
+    ga_service = client.get_service("GoogleAdsService")
+    # Escludiamo già a livello di query i termini con status EXCLUDED
+    query = """
+        SELECT search_term_view.search_term, search_term_view.status, metrics.impressions
+        FROM search_term_view
+        WHERE segments.date DURING LAST_7_DAYS
+        AND metrics.impressions > 0
+        AND search_term_view.status != 'EXCLUDED'
+    """
+    search_terms = []
+    try:
+        response = ga_service.search(customer_id=customer_id, query=query)
+        for row in response:
+            term = row.search_term_view.search_term
+            
+            # Aggiungiamo il termine solo se non è già tra quelli da analizzare 
+            # e se NON è già presente nella nostra lista master
+            if term not in search_terms and term not in existing_negatives:
+                search_terms.append(term)
+                
+        # Restituiamo solo le prime 400 keyword "nuove" per il test
+        return search_terms[:4000] 
+    except GoogleAdsException as ex:
+        print(f"❌ Errore Google Ads: {ex}")
+        return []
+
+def evaluate_terms_with_ai(search_terms):
+    vertexai.init(project=GCP_PROJECT_ID, location=GCP_LOCATION)
+    # Utilizzo della versione stabile e performante
+    model = GenerativeModel("gemini-2.5-flash") 
+    generation_config = GenerationConfig(response_mime_type="application/json")
+    
+    full_results = []
+    chunk_size = 400 
+    
+    for i in range(0, len(search_terms), chunk_size):
+        chunk = search_terms[i:i + chunk_size]
+        
+        prompt = f"""
+        Sei un esperto di digital marketing B2B. Analizza questi termini di ricerca.
+        REGOLE: 
+        - Mantieni (KEEP) tutto ciò che riguarda "Cambia con i tuoi interessi!!!!".
+        - Escludi (EXCLUDE) brand concorrenti puri ("Cambia con i tuoi competitor").
+        
+        Termini: {json.dumps(chunk)}
+        
+        Rispondi con un array JSON:
+        [{{ "term": "...", "action": "EXCLUDE/KEEP", "reason": "..." }}]
+        """
+
+        try:
+            response = model.generate_content(prompt, generation_config=generation_config)
+            evaluations = json.loads(response.text)
+            full_results.extend(evaluations)
+        except Exception as e:
+            print(f"⚠️ Errore AI sul blocco: {e}")
+            
+    return full_results
+
+def add_negative_keywords(client, customer_id, shared_set_id, keywords_to_exclude):
+    if not keywords_to_exclude: return
+    shared_criterion_service = client.get_service("SharedCriterionService")
+    operations = []
+    
+    # Lista per tenere traccia delle keyword ignorate
+    skipped_keywords = []
+
+    for keyword in keywords_to_exclude:
+        # CONTROLLO GOOGLE ADS: Max 80 caratteri e Max 10 parole
+        if len(keyword) > 80 or len(keyword.split()) > 10:
+            skipped_keywords.append(keyword)
+            continue # Salta questo giro del ciclo e passa alla prossima keyword
+            
+        operation = client.get_type("SharedCriterionOperation")
+        shared_criterion = operation.create
+        shared_criterion.keyword.match_type = client.enums.KeywordMatchTypeEnum.EXACT
+        shared_criterion.keyword.text = keyword
+        shared_criterion.shared_set = client.get_service("SharedSetService").shared_set_path(customer_id, shared_set_id)
+        operations.append(operation)
+
+    # Segnaliamo se abbiamo dovuto saltare qualcosa
+    if skipped_keywords:
+        print(f"\n⚠️  ATTENZIONE: {len(skipped_keywords)} keyword sono state scartate perché superano i limiti di Google (80 caratteri o 10 parole).")
+        for sk in skipped_keywords:
+            print(f"   - Ignorata: {sk[:50]}...")
+
+    # Se dopo la pulizia non è rimasto nulla, ci fermiamo qui
+    if not operations:
+        print("\nNessuna keyword valida rimasta da inviare a Google Ads.")
+        return
+
+    try:
+        shared_criterion_service.mutate_shared_criteria(customer_id=customer_id, operations=operations)
+        print(f"\n🛡️  OK: {len(operations)} keyword caricate correttamente sulla lista Ads.")
+    except Exception as e:
+        print(f"\n❌ Errore durante l'invio a Google Ads: {e}")
+def main(event, context):
+    print("\n" + "="*80)
+    print("🔎 ANALISI TERMINI DI RICERCA (TEST 400 KEYWORD NUOVE)")
+    print("="*80)
+    
+    try:
+        googleads_client = GoogleAdsClient.load_from_env()
+        
+        # 1. Recupera le keyword già escluse dalla lista master
+        print("📥 Recupero keyword già presenti nell'elenco esclusioni...")
+        existing_negatives = get_existing_negatives(googleads_client, GOOGLE_ADS_CUSTOMER_ID, NEGATIVE_LIST_ID)
+        print(f"✅ Trovate {len(existing_negatives)} keyword già escluse nella lista master.")
+        
+        # 2. Ottieni nuovi termini di ricerca (che non sono già esclusi)
+        search_terms = get_search_terms(googleads_client, GOOGLE_ADS_CUSTOMER_ID, existing_negatives)
+        
+        if search_terms:
+            print(f"\n🧠 Analisi in corso di {len(search_terms)} nuovi termini tramite Gemini...")
+            results = evaluate_terms_with_ai(search_terms)
+            
+            print(f"\n{'ESITO':<10} | {'TERMINE':<30} | {'MOTIVAZIONE'}")
+            print("-" * 80)
+            
+            terms_to_exclude = []
+            for res in results:
+                azione = res.get('action', 'N/A')
+                termine = res.get('term', 'N/A')
+                motivo = res.get('reason', 'N/A')
+                
+                print(f"{azione:<10} | {termine[:30]:<30} | {motivo}")
+                
+                if azione == "EXCLUDE":
+                    terms_to_exclude.append(termine)
+            
+            # 3. Conferma manuale prima di inviare i dati a Google Ads
+            if terms_to_exclude:
+                print(f"\n⚠️  ATTENZIONE: Trovate {len(terms_to_exclude)} keyword da ESCLUDERE.")
+                conferma = input("Vuoi procedere col caricamento in Google Ads? [s/N]: ")
+                if conferma.lower() == 's':
+                    add_negative_keywords(googleads_client, GOOGLE_ADS_CUSTOMER_ID, NEGATIVE_LIST_ID, terms_to_exclude)
+                else:
+                    print("🚫 Operazione annullata. Nessuna keyword è stata caricata.")
+            else:
+                print("\n✅ Nessuna keyword da escludere tra quelle analizzate.")
+                
+        else:
+            print("\nNessun nuovo termine da analizzare.")
+            
+    except Exception as e:
+        print(f"❌ ERRORE GENERALE: {e}")
+
+    print("\n" + "="*80)
+
+if __name__ == "__main__":
+    main(None, None)
